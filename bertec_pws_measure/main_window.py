@@ -213,7 +213,7 @@ class MainWindow(QMainWindow):
                 background: #f3f4f6;
             }
             QPushButton[primary="true"] {
-                background: rgba(28, 100, 58, 0.96);
+                background: rgba(28, 100, 58, 0.99);
                 color: white;
                 border: 1px solid rgba(20, 75, 42, 1.0);
                 font-weight: 700;
@@ -222,18 +222,18 @@ class MainWindow(QMainWindow):
                 background: rgba(20, 78, 44, 1.0);
             }
             QPushButton[primary="true"]:disabled {
-                background: rgba(28, 100, 58, 0.35);
-                color: rgba(255, 255, 255, 0.60);
-                border: 1px solid rgba(20, 75, 42, 0.35);
+                background: rgba(28, 100, 58, 0.5);
+                color: rgba(255, 255, 255, 0.7);
+                border: 1px solid rgba(20, 75, 42, 0.5);
             }
             QPushButton[danger="true"] {
-                background: rgba(140, 45, 45, 0.96);
+                background: rgba(140, 45, 45, 0.99);
                 color: white;
                 border: 1px solid rgba(110, 32, 32, 1.0);
                 font-weight: 800;
             }
             QPushButton[stopButton="true"] {
-                background: rgba(145, 50, 50, 0.96);
+                background: rgba(145, 50, 50, 0.99);
                 color: white;
                 border: 1px solid rgba(110, 36, 36, 1.0);
                 font-weight: 900;
@@ -243,9 +243,9 @@ class MainWindow(QMainWindow):
                 background: rgba(110, 36, 36, 1.0);
             }
             QPushButton[stopButton="true"]:disabled {
-                background: rgba(145, 50, 50, 0.30);
-                color: rgba(255, 255, 255, 0.55);
-                border: 1px solid rgba(110, 36, 36, 0.30);
+                background: rgba(145, 50, 50, 0.5);
+                color: rgba(255, 255, 255, 0.7);
+                border: 1px solid rgba(110, 36, 36, 0.5);
             }
             QPushButton#startRunBtn {
                 font-size: 13pt;
@@ -254,7 +254,7 @@ class MainWindow(QMainWindow):
                 padding: 6px 12px;
             }
             QPushButton#stopRunBtn {
-                background: rgba(118, 48, 48, 0.96);
+                background: rgba(118, 48, 48, 0.99);
                 border: 1px solid rgba(88, 34, 34, 1.0);
                 color: white;
                 font-weight: 900;
@@ -267,9 +267,9 @@ class MainWindow(QMainWindow):
                 background: rgba(88, 34, 34, 1.0);
             }
             QPushButton#stopRunBtn:disabled {
-                background: rgba(118, 48, 48, 0.30);
-                color: rgba(255, 255, 255, 0.55);
-                border: 1px solid rgba(88, 34, 34, 0.30);
+                background: rgba(118, 48, 48, 0.5);
+                color: rgba(255, 255, 255, 0.7);
+                border: 1px solid rgba(88, 34, 34, 0.5);
             }
             QPushButton[pageActive="true"] {
                 background: #1f2937;
@@ -526,9 +526,6 @@ class MainWindow(QMainWindow):
         self.current_speed_label.setAlignment(Qt.AlignCenter)
         self.current_speed_label.setStyleSheet("font-size: 22px; font-weight: 800; color: #0f766e;")
 
-        self.selection_count_label = QLabel("상승 0/3, 하강 0/3")
-        self.algorithm_label = QLabel()
-
         self.pws_speed_step_spin = QDoubleSpinBox()
         self.pws_speed_step_spin.setRange(0.01, 0.20)
         self.pws_speed_step_spin.setDecimals(2)
@@ -545,7 +542,6 @@ class MainWindow(QMainWindow):
         self.pws_transition_seconds_spin.setRange(0, 60)
         self.pws_transition_seconds_spin.setValue(3)
         self.pws_transition_seconds_spin.setSuffix(" s")
-        self._refresh_algorithm_label()
 
         self.select_speed_button = QPushButton("선택")
         self.select_speed_button.setProperty("primary", True)
@@ -584,9 +580,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(QLabel("상태"), 0, 0)
         layout.addWidget(self.measurement_state_label, 0, 1, 1, 3)
         layout.addWidget(QLabel("현재 명령 속도"), 1, 0)
-        layout.addWidget(self.current_speed_label, 1, 1)
-        layout.addWidget(self.selection_count_label, 1, 2)
-        layout.addWidget(self.algorithm_label, 1, 3)
+        layout.addWidget(self.current_speed_label, 1, 1, 1, 3)
         layout.addWidget(QLabel("속도 변경 간격"), 2, 0)
         layout.addWidget(self.pws_speed_step_spin, 2, 1)
         layout.addWidget(QLabel("유지 시간"), 2, 2)
@@ -604,9 +598,10 @@ class MainWindow(QMainWindow):
         table.verticalHeader().setVisible(False)
         table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         table.setSelectionMode(QAbstractItemView.NoSelection)
-        table.setMinimumHeight(30)
-        table.setMaximumHeight(100)
-        table.verticalHeader().setDefaultSectionSize(24)
+        # 헤더 + 회차 3행이 잘리지 않도록 높이 확보 (기본 행高约 24px)
+        table.setMinimumHeight(120)
+        table.setMaximumHeight(130)
+        table.verticalHeader().setDefaultSectionSize(26)
         table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         return table
 
@@ -640,10 +635,11 @@ class MainWindow(QMainWindow):
 
         self.run_elapsed_label = QLabel("경과 00:00")
         self.run_elapsed_label.setAlignment(Qt.AlignCenter)
+        self.run_elapsed_label.setVisible(False)
         self.run_elapsed_label.setStyleSheet(
-            "font-size: 30px; font-weight: 900; color: #dc2626;"
-            "background: #fff7f7; border: 1px solid #fecaca; border-radius: 8px;"
-            "padding: 8px 12px;"
+            "font-size: 18px; font-weight: 700; color: #dc2626;"
+            "background: #fff7f7; border: 1px solid #fecaca; border-radius: 6px;"
+            "padding: 4px 10px;"
         )
 
         self.run_status_label = QLabel("대기 중")
@@ -694,9 +690,6 @@ class MainWindow(QMainWindow):
         self.emergency_stop_button.clicked.connect(self._emergency_stop)
         self.max_speed_spin.valueChanged.connect(self._sync_safety_limits)
         self.max_acceleration_spin.valueChanged.connect(self._sync_safety_limits)
-        self.pws_speed_step_spin.valueChanged.connect(self._refresh_algorithm_label)
-        self.pws_hold_seconds_spin.valueChanged.connect(self._refresh_algorithm_label)
-        self.pws_transition_seconds_spin.valueChanged.connect(self._refresh_algorithm_label)
         self.manual_apply_button.clicked.connect(self._apply_manual_speed)
         self.manual_stop_button.clicked.connect(self._manual_stop)
         self.reset_start_speeds_button.clicked.connect(self._reset_start_speeds_to_default)
@@ -723,15 +716,6 @@ class MainWindow(QMainWindow):
         self.manual_acceleration_spin.setMaximum(max_acceleration)
         if self.manual_acceleration_spin.value() > max_acceleration:
             self.manual_acceleration_spin.setValue(max_acceleration)
-
-    def _refresh_algorithm_label(self, *args: object) -> None:
-        speed_step = self.pws_speed_step_spin.value()
-        hold_seconds = self.pws_hold_seconds_spin.value()
-        transition_seconds = self.pws_transition_seconds_spin.value()
-        self.algorithm_label.setText(
-            f"{speed_step:.2f} m/s 변경, {hold_seconds}초 유지, "
-            f"전환 대기 {transition_seconds}초, 상승/하강 각 3회"
-        )
 
     def _set_current_page(self, index: int) -> None:
         self.pages.setCurrentIndex(index)
@@ -973,6 +957,7 @@ class MainWindow(QMainWindow):
         spec = CONDITION_SPECS[flag]
         self.selected_condition_label.setText(spec.label)
         self._refresh_selected_pws_label()
+        self._apply_button_state()
         log_event(self.logger, logging.INFO, "CONDITION", "Condition selected", condition=flag.value)
 
     def _request_measurement(self, flag: ConditionFlag) -> None:
@@ -1037,9 +1022,6 @@ class MainWindow(QMainWindow):
         speed = float(payload.get("current_speed_mps", 0.0))
         if payload.get("phase") != MeasurementPhase.IDLE.value:
             self.current_speed_label.setText(format_speed(speed))
-        asc = int(payload.get("ascending_count", 0))
-        desc = int(payload.get("descending_count", 0))
-        self.selection_count_label.setText(f"상승 {asc}/3, 하강 {desc}/3")
         self._apply_button_state()
 
     def _on_selection_recorded(self, payload: object) -> None:
@@ -1124,6 +1106,7 @@ class MainWindow(QMainWindow):
             text = "--" if not pws_item else format_speed(float(pws_item.get("speed_mps", 0.0)))
             self.pws_labels[flag].setText(text)
         self._refresh_selected_pws_label()
+        self._apply_button_state()
 
     def _refresh_selected_pws_label(self) -> None:
         pws_item = self.subject_record.get("pws", {}).get(self.current_condition.value)
@@ -1169,13 +1152,14 @@ class MainWindow(QMainWindow):
         self._run_planned_s = int(self.run_duration_spin.value())
         self._run_elapsed_s = 0
         self._run_remaining_s = self._run_planned_s
-        self._refresh_elapsed_label()
         try:
             self.controller.set_speed(self._run_speed_mps, self._run_acceleration_mps2)  # type: ignore[union-attr]
         except TreadmillError as exc:
             self.status_label.set_status("error")
             QMessageBox.critical(self, "Start 실패", str(exc))
             return
+        self._refresh_elapsed_label()
+        self.run_elapsed_label.setVisible(True)
         self.status_label.set_status("running")
         self.current_speed_label.setText(format_speed(self._run_speed_mps))
         self.run_timer.start()
@@ -1240,6 +1224,7 @@ class MainWindow(QMainWindow):
             )
         self.status_label.set_status("connected" if self._controller_ready() else "disconnected")
         self.run_status_label.setText("완료" if completed else "중지됨")
+        self.run_elapsed_label.setVisible(False)
         self._run_flag = None
         self._apply_button_state()
 
@@ -1255,7 +1240,11 @@ class MainWindow(QMainWindow):
             MeasurementPhase.DESCENDING,
         })
         self.cancel_measure_button.setEnabled(measuring)
-        self.start_run_button.setEnabled(connected and not measuring and not running)
+        has_saved_pws = (
+            self.subject_record.get("pws", {}).get(self.current_condition.value)
+            is not None
+        )
+        self.start_run_button.setEnabled(has_saved_pws and not measuring and not running)
         self.stop_run_button.setEnabled(running)
         self.manual_speed_spin.setEnabled(connected and not measuring and not running)
         self.manual_acceleration_spin.setEnabled(connected and not measuring and not running)
