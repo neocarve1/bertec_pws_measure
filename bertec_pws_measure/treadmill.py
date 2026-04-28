@@ -51,28 +51,35 @@ class SimulatedTreadmillController(BaseTreadmillController):
 class BertecControlPanelController(BaseTreadmillController):
     """Bertec Treadmill Control Panel (legacy) controller.
 
-    Communicates via TCP on port 4000 using a 64-byte binary packet.
+    구형 Bertec instrumented treadmill의 ``Treadmill Control Panel``과
+    TCP/4000 으로 통신한다. 패킷 사양(64 byte setpoint)은 NI 포럼에 첨부된
+    Bertec 공식 help 문서와 willpower2727 MATLAB 툴박스에서 검증되었다.
 
-    Packet layout (little-endian, 64 bytes total):
-      Byte  0      : uint8   command byte (0x01)
-      Bytes 1–8    : int16×4 belt speeds [L, R, L, R] in mm/s
-      Bytes 9–16   : int16×4 accelerations [×4] in mm/s²
-      Bytes 17–18  : int16   incline (unused, 0)
-      Bytes 19–26  : int16×4 speed complements (bitwise NOT of each speed)
-      Bytes 27–34  : int16×4 accel complements (bitwise NOT of each accel)
-      Bytes 35–36  : int16   incline complement (bitwise NOT of incline)
+    Setpoint packet (PC → Bertec, 64 bytes, **big-endian / network byte order**):
+      Byte  0      : uint8   format byte (0x00 = setpoint)
+      Bytes 1–8    : int16×4 belt speeds        [right, left, 0, 0]   (mm/s)
+      Bytes 9–16   : int16×4 belt accelerations [right, left, 0, 0]   (mm/s²)
+      Bytes 17–18  : int16   incline (1/100°, ≥0)
+      Bytes 19–26  : int16×4 speed complement   (byte-wise 1's complement)
+      Bytes 27–34  : int16×4 accel complement   (byte-wise 1's complement)
+      Bytes 35–36  : int16   incline complement (byte-wise 1's complement)
       Bytes 37–63  : uint8×27 zero padding
 
-    Speed unit  : mm/s  (multiply m/s × 1000)
-    Accel unit  : mm/s² (multiply m/s² × 1000)
+    Feedback packet (Bertec → PC, 32 bytes):
+      uint8 format + int16×4 belt speeds + int16 incline + 21 byte padding.
+    송신 후에는 OS recv 버퍼가 차지 않도록 32 byte 단위로 비워준다.
     """
 
-    _CMD_BYTE = 0x01
+    _CMD_BYTE = 0x00  # Bertec spec: setpoint format = 0
     _PACKET_SIZE = 64
-    # struct format: 1B + 4h speeds + 4h accels + 1h incline +
-    #                4h speed_comp + 4h accel_comp + 1h incline_comp = 37 bytes
-    # then 27 bytes zero-padding appended manually
-    _STRUCT_FMT = "<B 4h 4h h 4h 4h h"
+    _FEEDBACK_PACKET_SIZE = 32
+    # `>` = big-endian (네트워크 바이트 순서)
+    _STRUCT_FMT = ">B 4h 4h h 4h 4h h"
+
+    # mm/s, mm/s² 단위 한계 (Bertec 사양 + MATLAB getPayload.m 검증)
+    _MAX_SPEED_MM = 6500
+    _MIN_ACCEL_MM = 1
+    _MAX_ACCEL_MM = 3000
 
     def __init__(self, config: TreadmillConnectionConfig) -> None:
         super().__init__(config)
@@ -107,14 +114,18 @@ class BertecControlPanelController(BaseTreadmillController):
             raise TreadmillError("Treadmill이 연결되지 않았습니다.")
         safe_speed = self._clamp_speed(speed_mps)
         safe_accel = self._clamp_acceleration(acceleration_mps2)
+        self._drain_feedback()
         self._send(_build_packet(safe_speed, safe_accel))
+        self._drain_feedback()
         self.current_speed_mps = safe_speed
         self.current_acceleration_mps2 = safe_accel
 
     def stop(self) -> None:
         if not self.connected or self._sock is None:
             return
+        self._drain_feedback()
         self._send(_build_packet(0.0, self.config.default_acceleration_mps2))
+        self._drain_feedback()
         self.current_speed_mps = 0.0
 
     def _send(self, data: bytes) -> None:
@@ -126,42 +137,61 @@ class BertecControlPanelController(BaseTreadmillController):
             self.connected = False
             raise TreadmillError(f"명령 전송 실패: {exc}") from exc
 
+    def _drain_feedback(self) -> None:
+        # Bertec이 32 byte feedback을 반복 송신하므로 OS 버퍼를 비우지 않으면
+        # 다음 setpoint가 거부될 수 있다. non-blocking으로 수신 버퍼를 비운다.
+        if self._sock is None:
+            return
+        try:
+            self._sock.setblocking(False)
+            while True:
+                try:
+                    chunk = self._sock.recv(self._FEEDBACK_PACKET_SIZE)
+                except (BlockingIOError, OSError):
+                    break
+                if not chunk:
+                    break
+        finally:
+            try:
+                self._sock.setblocking(True)
+                self._sock.settimeout(self.config.timeout_s)
+            except OSError:
+                pass
+
 
 def _build_packet(speed_mps: float, accel_mps2: float) -> bytes:
-    """Build a 64-byte Bertec Control Panel command packet.
+    """Build a 64-byte Bertec Control Panel setpoint packet (big-endian)."""
 
-    Both belts (left/right) receive the same speed and acceleration.
-    Speed and acceleration are converted from m/s → mm/s (×1000).
-    Complement fields are bitwise NOT of the original int16 values.
-    """
+    # m/s → mm/s, m/s² → mm/s² 로 환산
     speed_mm = int(round(speed_mps * 1000))
     accel_mm = int(round(accel_mps2 * 1000))
 
-    # Clamp to int16 range
-    speed_mm = max(-32768, min(32767, speed_mm))
-    accel_mm = max(-32768, min(32767, accel_mm))
+    # 장비 사양 한계로 saturation
+    max_speed = BertecControlPanelController._MAX_SPEED_MM
+    speed_mm = max(-max_speed, min(max_speed, speed_mm))
+    if accel_mm < BertecControlPanelController._MIN_ACCEL_MM:
+        accel_mm = BertecControlPanelController._MIN_ACCEL_MM
+    accel_mm = min(accel_mm, BertecControlPanelController._MAX_ACCEL_MM)
 
-    speeds = [speed_mm, speed_mm, speed_mm, speed_mm]   # L, R, L, R
-    accels = [accel_mm, accel_mm, accel_mm, accel_mm]
+    # 슬롯 의미: [right, left, 0, 0]. 본 GUI는 좌우 동일 속도이므로 두 자리에 같은 값.
+    speeds = [speed_mm, speed_mm, 0, 0]
+    accels = [accel_mm, accel_mm, 0, 0]
     incline = 0
 
-    # Bitwise NOT reinterpreted as signed int16
-    speed_comp = [~s for s in speeds]
-    accel_comp = [~a for a in accels]
-    incline_comp = ~incline
-
-    header = struct.pack(
-        BertecControlPanelController._STRUCT_FMT,
+    # 본체 9개 int16 (4 speeds + 4 accels + 1 incline)
+    body = struct.pack(
+        ">B 4h 4h h",
         BertecControlPanelController._CMD_BYTE,
         *speeds,
         *accels,
         incline,
-        *speed_comp,
-        *accel_comp,
-        incline_comp,
     )
-    # struct.calcsize("<B 4h 4h h 4h 4h h") == 37, pad to 64
-    return header + b"\x00" * (BertecControlPanelController._PACKET_SIZE - len(header))
+    # complement는 본체의 9개 int16 영역(18 byte)에 대한 byte-wise 1's complement
+    body_int16 = body[1:]  # format byte 제외
+    complement = bytes((~b) & 0xFF for b in body_int16)
+
+    packet = body + complement
+    return packet + b"\x00" * (BertecControlPanelController._PACKET_SIZE - len(packet))
 
 
 def create_controller(config: TreadmillConnectionConfig) -> BaseTreadmillController:
