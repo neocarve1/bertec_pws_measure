@@ -1,0 +1,17 @@
+# Python 캐시 및 가상환경
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.env/
+
+# 편집기/IDE
+.idea/
+.vscode/
+*.swp
+*.tmp.*
+
+# 세션 로그·로컬 측정 결과(저장소에는 소스만)
+logs/
+results/
