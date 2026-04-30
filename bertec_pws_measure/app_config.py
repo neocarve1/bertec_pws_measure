@@ -78,6 +78,8 @@ class TreadmillConnectionConfig:
     encoding: str = "ascii"
     max_speed_mps: float = 2.0
     max_acceleration_mps2: float = 1.0
+    max_incline_deg: float = 15.0
+    default_incline_deg: float = 0.0
     default_acceleration_mps2: float = 0.1
     speed_command_template: str = "SET_SPEED {left:.3f} {right:.3f} {acceleration:.3f}\n"
     stop_command: str = "STOP\n"

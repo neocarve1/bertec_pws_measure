@@ -16,7 +16,10 @@ class BaseTreadmillController:
         self.config = config
         self.connected = False
         self.current_speed_mps = 0.0
+        self.current_right_speed_mps = 0.0
+        self.current_left_speed_mps = 0.0
         self.current_acceleration_mps2 = config.default_acceleration_mps2
+        self.current_incline_deg = config.default_incline_deg
 
     def connect(self) -> None:
         self.connected = True
@@ -24,17 +27,37 @@ class BaseTreadmillController:
     def disconnect(self) -> None:
         self.connected = False
         self.current_speed_mps = 0.0
+        self.current_right_speed_mps = 0.0
+        self.current_left_speed_mps = 0.0
         self.current_acceleration_mps2 = self.config.default_acceleration_mps2
+        self.current_incline_deg = self.config.default_incline_deg
 
-    def set_speed(self, speed_mps: float, acceleration_mps2: Optional[float] = None) -> None:
+    def set_speed(
+        self,
+        speed_mps: float,
+        acceleration_mps2: Optional[float] = None,
+        incline_deg: Optional[float] = None,
+    ) -> None:
+        self.set_setpoint(speed_mps, speed_mps, acceleration_mps2, incline_deg)
+
+    def set_setpoint(
+        self,
+        right_speed_mps: float,
+        left_speed_mps: float,
+        acceleration_mps2: Optional[float] = None,
+        incline_deg: Optional[float] = None,
+    ) -> None:
         if not self.connected:
             raise TreadmillError("Treadmill is not connected.")
-        self.current_speed_mps = self._clamp_speed(speed_mps)
+        self.current_right_speed_mps = self._clamp_speed(right_speed_mps)
+        self.current_left_speed_mps = self._clamp_speed(left_speed_mps)
+        self.current_speed_mps = (self.current_right_speed_mps + self.current_left_speed_mps) / 2.0
         self.current_acceleration_mps2 = self._clamp_acceleration(acceleration_mps2)
+        self.current_incline_deg = self._clamp_incline(incline_deg)
 
     def stop(self) -> None:
         if self.connected:
-            self.set_speed(0.0)
+            self.set_speed(0.0, incline_deg=self.current_incline_deg)
 
     def _clamp_speed(self, speed_mps: float) -> float:
         return min(max(speed_mps, 0.0), self.config.max_speed_mps)
@@ -42,6 +65,10 @@ class BaseTreadmillController:
     def _clamp_acceleration(self, acceleration_mps2: Optional[float]) -> float:
         requested = self.config.default_acceleration_mps2 if acceleration_mps2 is None else acceleration_mps2
         return min(max(requested, 0.0), self.config.max_acceleration_mps2)
+
+    def _clamp_incline(self, incline_deg: Optional[float]) -> float:
+        requested = self.current_incline_deg if incline_deg is None else incline_deg
+        return min(max(requested, 0.0), self.config.max_incline_deg)
 
 
 class SimulatedTreadmillController(BaseTreadmillController):
@@ -95,6 +122,9 @@ class BertecControlPanelController(BaseTreadmillController):
             raise TreadmillError(f"Bertec Control Panel 연결 실패: {exc}") from exc
         self.connected = True
         self.current_speed_mps = 0.0
+        self.current_right_speed_mps = 0.0
+        self.current_left_speed_mps = 0.0
+        self.current_incline_deg = self.config.default_incline_deg
 
     def disconnect(self) -> None:
         try:
@@ -108,25 +138,64 @@ class BertecControlPanelController(BaseTreadmillController):
                     self._sock = None
             self.connected = False
             self.current_speed_mps = 0.0
+            self.current_right_speed_mps = 0.0
+            self.current_left_speed_mps = 0.0
 
-    def set_speed(self, speed_mps: float, acceleration_mps2: Optional[float] = None) -> None:
+    def set_speed(
+        self,
+        speed_mps: float,
+        acceleration_mps2: Optional[float] = None,
+        incline_deg: Optional[float] = None,
+    ) -> None:
+        self.set_setpoint(speed_mps, speed_mps, acceleration_mps2, incline_deg)
+
+    def set_setpoint(
+        self,
+        right_speed_mps: float,
+        left_speed_mps: float,
+        acceleration_mps2: Optional[float] = None,
+        incline_deg: Optional[float] = None,
+    ) -> None:
         if not self.connected or self._sock is None:
             raise TreadmillError("Treadmill이 연결되지 않았습니다.")
-        safe_speed = self._clamp_speed(speed_mps)
+        safe_right_speed = self._clamp_speed(right_speed_mps)
+        safe_left_speed = self._clamp_speed(left_speed_mps)
         safe_accel = self._clamp_acceleration(acceleration_mps2)
+        safe_incline = self._clamp_incline(incline_deg)
         self._drain_feedback()
-        self._send(_build_packet(safe_speed, safe_accel))
+        self._send(
+            _build_packet(
+                safe_right_speed,
+                safe_accel,
+                left_speed_mps=safe_left_speed,
+                left_accel_mps2=safe_accel,
+                incline_deg=safe_incline,
+            )
+        )
         self._drain_feedback()
-        self.current_speed_mps = safe_speed
+        self.current_right_speed_mps = safe_right_speed
+        self.current_left_speed_mps = safe_left_speed
+        self.current_speed_mps = (safe_right_speed + safe_left_speed) / 2.0
         self.current_acceleration_mps2 = safe_accel
+        self.current_incline_deg = safe_incline
 
     def stop(self) -> None:
         if not self.connected or self._sock is None:
             return
         self._drain_feedback()
-        self._send(_build_packet(0.0, self.config.default_acceleration_mps2))
+        self._send(
+            _build_packet(
+                0.0,
+                self.config.default_acceleration_mps2,
+                left_speed_mps=0.0,
+                left_accel_mps2=self.config.default_acceleration_mps2,
+                incline_deg=self.current_incline_deg,
+            )
+        )
         self._drain_feedback()
         self.current_speed_mps = 0.0
+        self.current_right_speed_mps = 0.0
+        self.current_left_speed_mps = 0.0
 
     def _send(self, data: bytes) -> None:
         if self._sock is None:
@@ -159,24 +228,28 @@ class BertecControlPanelController(BaseTreadmillController):
                 pass
 
 
-def _build_packet(speed_mps: float, accel_mps2: float) -> bytes:
+def _build_packet(
+    right_speed_mps: float,
+    right_accel_mps2: float,
+    *,
+    left_speed_mps: Optional[float] = None,
+    left_accel_mps2: Optional[float] = None,
+    incline_deg: float = 0.0,
+) -> bytes:
     """Build a 64-byte Bertec Control Panel setpoint packet (big-endian)."""
 
     # m/s → mm/s, m/s² → mm/s² 로 환산
-    speed_mm = int(round(speed_mps * 1000))
-    accel_mm = int(round(accel_mps2 * 1000))
+    left_speed = right_speed_mps if left_speed_mps is None else left_speed_mps
+    left_accel = right_accel_mps2 if left_accel_mps2 is None else left_accel_mps2
+    right_speed_mm = _speed_to_mm(right_speed_mps)
+    left_speed_mm = _speed_to_mm(left_speed)
+    right_accel_mm = _accel_to_mm(right_accel_mps2)
+    left_accel_mm = _accel_to_mm(left_accel)
+    incline = _incline_to_centideg(incline_deg)
 
-    # 장비 사양 한계로 saturation
-    max_speed = BertecControlPanelController._MAX_SPEED_MM
-    speed_mm = max(-max_speed, min(max_speed, speed_mm))
-    if accel_mm < BertecControlPanelController._MIN_ACCEL_MM:
-        accel_mm = BertecControlPanelController._MIN_ACCEL_MM
-    accel_mm = min(accel_mm, BertecControlPanelController._MAX_ACCEL_MM)
-
-    # 슬롯 의미: [right, left, 0, 0]. 본 GUI는 좌우 동일 속도이므로 두 자리에 같은 값.
-    speeds = [speed_mm, speed_mm, 0, 0]
-    accels = [accel_mm, accel_mm, 0, 0]
-    incline = 0
+    # 슬롯 의미: [right, left, 0, 0].
+    speeds = [right_speed_mm, left_speed_mm, 0, 0]
+    accels = [right_accel_mm, left_accel_mm, 0, 0]
 
     # 본체 9개 int16 (4 speeds + 4 accels + 1 incline)
     body = struct.pack(
@@ -192,6 +265,25 @@ def _build_packet(speed_mps: float, accel_mps2: float) -> bytes:
 
     packet = body + complement
     return packet + b"\x00" * (BertecControlPanelController._PACKET_SIZE - len(packet))
+
+
+def _speed_to_mm(speed_mps: float) -> int:
+    max_speed = BertecControlPanelController._MAX_SPEED_MM
+    speed_mm = int(round(speed_mps * 1000))
+    return max(-max_speed, min(max_speed, speed_mm))
+
+
+def _accel_to_mm(accel_mps2: float) -> int:
+    accel_mm = int(round(accel_mps2 * 1000))
+    if accel_mm < BertecControlPanelController._MIN_ACCEL_MM:
+        accel_mm = BertecControlPanelController._MIN_ACCEL_MM
+    return min(accel_mm, BertecControlPanelController._MAX_ACCEL_MM)
+
+
+def _incline_to_centideg(incline_deg: float) -> int:
+    max_incline = int(round(15.0 * 100))
+    centideg = int(round(incline_deg * 100))
+    return max(0, min(max_incline, centideg))
 
 
 def create_controller(config: TreadmillConnectionConfig) -> BaseTreadmillController:

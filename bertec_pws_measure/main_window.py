@@ -6,7 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from qtpy.QtCore import Qt, QTimer
+from qtpy.QtCore import QObject, Qt, QThread, QTimer, Signal
 from qtpy.QtWidgets import (
     QApplication,
     QAbstractItemView,
@@ -47,6 +47,13 @@ from .app_config import (
     format_speed,
 )
 from .logging_utils import configure_logging, log_event
+from .preflight import (
+    PreflightResult,
+    PreflightStepResult,
+    run_bench_test,
+    run_packet_test,
+    run_tcp_probe,
+)
 from .pws_engine import MeasurementPhase, PwsMeasurementEngine
 from .storage import (
     append_run,
@@ -87,6 +94,72 @@ class StatusLabel(QLabel):
         )
 
 
+class PreflightWorker(QObject):
+    progress = Signal(object)
+    finished = Signal(object)
+
+    def __init__(
+        self,
+        test_name: str,
+        config: TreadmillConnectionConfig,
+        bench_speed_mps: float,
+        accel_mps2: float,
+        bench_duration_s: float,
+        incline_deg: float = 0.0,
+    ) -> None:
+        super().__init__()
+        self.test_name = test_name
+        self.config = config
+        self.bench_speed_mps = bench_speed_mps
+        self.accel_mps2 = accel_mps2
+        self.bench_duration_s = bench_duration_s
+        self.incline_deg = incline_deg
+        self._abort_requested = False
+
+    def request_abort(self) -> None:
+        self._abort_requested = True
+
+    def run(self) -> None:
+        try:
+            if self.test_name == "packet":
+                step = run_packet_test(
+                    self.bench_speed_mps,
+                    self.accel_mps2,
+                    incline_deg=self.incline_deg,
+                )
+            elif self.test_name == "tcp":
+                step = run_tcp_probe(
+                    self.config,
+                    accel_mps2=self.accel_mps2,
+                    incline_deg=self.incline_deg,
+                )
+            elif self.test_name == "bench":
+                step = run_bench_test(
+                    self.config,
+                    bench_speed_mps=self.bench_speed_mps,
+                    accel_mps2=self.accel_mps2,
+                    bench_duration_s=self.bench_duration_s,
+                    incline_deg=self.incline_deg,
+                    abort_requested=lambda: self._abort_requested,
+                )
+            else:
+                step = PreflightStepResult("Preflight", False, f"Unknown preflight test: {self.test_name}")
+            self.progress.emit(step)
+            result = PreflightResult(step.passed, [step])
+        except Exception as exc:  # pragma: no cover - last-resort GUI safety net
+            result = PreflightResult(
+                False,
+                [
+                    PreflightStepResult(
+                        "Preflight",
+                        False,
+                        f"Unexpected preflight error: {exc}",
+                    )
+                ],
+            )
+        self.finished.emit(result)
+
+
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -116,6 +189,9 @@ class MainWindow(QMainWindow):
         self._run_elapsed_s = 0
         self._run_remaining_s = 0
         self._last_commanded_speed_mps = 0.0
+        self._preflight_running = False
+        self._preflight_thread: Optional[QThread] = None
+        self._preflight_worker: Optional[PreflightWorker] = None
 
         self.run_timer = QTimer(self)
         self.run_timer.setInterval(1000)
@@ -140,9 +216,19 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(root)
 
         top_row = QHBoxLayout()
-        title = QLabel("Bertec Treadmill PWS 측정")
-        title.setStyleSheet("font-size: 22px; font-weight: 800; color: #111827;")
-        top_row.addWidget(title)
+        top_row.setAlignment(Qt.AlignVCenter)
+        header_layout = QVBoxLayout()
+        header_layout.setContentsMargins(0, 0, 0, 0)
+        header_layout.setSpacing(1)
+        title = QLabel("Bertec Treadmill PWS")
+        title.setAlignment(Qt.AlignLeft)
+        title.setStyleSheet("font-size: 22px; font-weight: 800; color: #0b2f5b;")
+        header_layout.addWidget(title)
+        credit = QLabel("Designed & Developed by Jeongin Moon  |  neocarve1@gmail.com")
+        credit.setAlignment(Qt.AlignLeft)
+        credit.setStyleSheet("font-size: 9pt; font-weight: 600; color: #1f4f82;")
+        header_layout.addWidget(credit)
+        top_row.addLayout(header_layout)
         top_row.addStretch(1)
 
         self.main_page_button = QPushButton("Main")
@@ -161,6 +247,7 @@ class MainWindow(QMainWindow):
         main_layout.setContentsMargins(2, 2, 8, 2)
         main_layout.setSpacing(10)
         main_layout.addWidget(self._build_connection_section())
+        main_layout.addWidget(self._build_drive_section())
         main_layout.addWidget(self._build_condition_section())
         main_layout.addWidget(self._build_measurement_section())
         main_layout.addWidget(self._build_run_section())
@@ -308,21 +395,10 @@ class MainWindow(QMainWindow):
         )
 
     def _build_connection_section(self) -> QGroupBox:
-        group = QGroupBox("1. Bertec 연결 및 피험자")
+        group = QGroupBox("1. 연결")
         grid = QGridLayout(group)
         grid.setColumnStretch(1, 1)
         grid.setColumnStretch(3, 1)
-
-        self.subject_edit = QLineEdit()
-        self.subject_edit.setPlaceholderText("예: S01")
-        self.subject_edit.setText("unnamed_subject")
-
-        self.data_folder_edit = QLineEdit(str(self.data_dir))
-        self.data_folder_edit.setReadOnly(True)
-        self.choose_folder_button = QPushButton("Folder...")
-        self.choose_folder_button.setIcon(self.style().standardIcon(QStyle.SP_DirOpenIcon))
-        self.load_record_button = QPushButton("Load...")
-        self.load_record_button.setIcon(self.style().standardIcon(QStyle.SP_DialogOpenButton))
 
         self.host_edit = QLineEdit("127.0.0.1")
         self.port_spin = QSpinBox()
@@ -331,6 +407,50 @@ class MainWindow(QMainWindow):
 
         self.simulation_checkbox = QCheckBox("Simulation mode")
         self.simulation_checkbox.setChecked(True)
+
+        self.status_label = StatusLabel()
+        self.connect_button = QPushButton("Connect")
+        self.connect_button.setIcon(self.style().standardIcon(QStyle.SP_DialogApplyButton))
+        self.disconnect_button = QPushButton("Disconnect")
+        self.disconnect_button.setIcon(self.style().standardIcon(QStyle.SP_DialogCancelButton))
+        self.preflight_packet_button = QPushButton("Packet Test")
+        self.preflight_packet_button.setToolTip("Build and validate a 64-byte tied-belt packet with incline 0")
+        self.preflight_packet_button.setIcon(self.style().standardIcon(QStyle.SP_FileDialogDetailedView))
+        self.preflight_tcp_button = QPushButton("TCP Probe")
+        self.preflight_tcp_button.setToolTip("Connect to Control Panel and send a zero-speed packet with incline 0")
+        self.preflight_tcp_button.setIcon(self.style().standardIcon(QStyle.SP_DialogApplyButton))
+        self.preflight_bench_button = QPushButton("Bench Test")
+        self.preflight_bench_button.setToolTip("Send a short low-speed command with incline 0, then stop")
+        self.preflight_bench_button.setIcon(self.style().standardIcon(QStyle.SP_MediaPlay))
+        self.emergency_stop_button = QPushButton("EMERGENCY STOP")
+        self.emergency_stop_button.setProperty("danger", True)
+        self.emergency_stop_button.setIcon(self.style().standardIcon(QStyle.SP_MessageBoxCritical))
+
+        grid.addWidget(QLabel("상태"), 0, 0)
+        grid.addWidget(self.status_label, 0, 1)
+        grid.addWidget(QLabel("Host"), 0, 2)
+        grid.addWidget(self.host_edit, 0, 3)
+        grid.addWidget(QLabel("Port"), 1, 0)
+        grid.addWidget(self.port_spin, 1, 1)
+        grid.addWidget(self.simulation_checkbox, 1, 2)
+
+        button_row = QHBoxLayout()
+        button_row.addWidget(self.connect_button)
+        button_row.addWidget(self.disconnect_button)
+        button_row.addSpacing(10)
+        button_row.addWidget(self.preflight_packet_button)
+        button_row.addWidget(self.preflight_tcp_button)
+        button_row.addWidget(self.preflight_bench_button)
+        button_row.addStretch(1)
+        button_row.addWidget(self.emergency_stop_button)
+        grid.addLayout(button_row, 2, 0, 1, 4)
+        return group
+
+    def _build_drive_section(self) -> QGroupBox:
+        group = QGroupBox("2. Bertec 구동")
+        grid = QGridLayout(group)
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(3, 1)
 
         self.max_speed_spin = QDoubleSpinBox()
         self.max_speed_spin.setRange(0.1, 5.0)
@@ -346,82 +466,87 @@ class MainWindow(QMainWindow):
         self.max_acceleration_spin.setValue(1.0)
         self.max_acceleration_spin.setSuffix(" m/s^2")
 
-        self.manual_speed_spin = QDoubleSpinBox()
-        self.manual_speed_spin.setRange(0.0, self.max_speed_spin.value())
-        self.manual_speed_spin.setDecimals(2)
-        self.manual_speed_spin.setSingleStep(0.03)
-        self.manual_speed_spin.setValue(0.30)
-        self.manual_speed_spin.setSuffix(" m/s")
+        self.right_speed_spin = QDoubleSpinBox()
+        self.right_speed_spin.setRange(0.0, self.max_speed_spin.value())
+        self.right_speed_spin.setDecimals(2)
+        self.right_speed_spin.setSingleStep(0.03)
+        self.right_speed_spin.setValue(0.30)
+        self.right_speed_spin.setSuffix(" m/s")
 
-        self.manual_acceleration_spin = QDoubleSpinBox()
-        self.manual_acceleration_spin.setRange(0.01, self.max_acceleration_spin.value())
-        self.manual_acceleration_spin.setDecimals(2)
-        self.manual_acceleration_spin.setSingleStep(0.05)
-        self.manual_acceleration_spin.setValue(0.10)
-        self.manual_acceleration_spin.setSuffix(" m/s^2")
+        self.left_speed_spin = QDoubleSpinBox()
+        self.left_speed_spin.setRange(0.0, self.max_speed_spin.value())
+        self.left_speed_spin.setDecimals(2)
+        self.left_speed_spin.setSingleStep(0.03)
+        self.left_speed_spin.setValue(0.30)
+        self.left_speed_spin.setSuffix(" m/s")
 
-        self.manual_apply_button = QPushButton("Apply Test Speed")
-        self.manual_apply_button.setProperty("primary", True)
-        self.manual_apply_button.setIcon(self.style().standardIcon(QStyle.SP_MediaPlay))
-        self.manual_stop_button = QPushButton("Test Stop")
-        self.manual_stop_button.setProperty("stopButton", True)
-        self.manual_stop_button.setMinimumWidth(112)
-        self.manual_stop_button.setIcon(self.style().standardIcon(QStyle.SP_MediaStop))
+        self.drive_acceleration_spin = QDoubleSpinBox()
+        self.drive_acceleration_spin.setRange(0.01, self.max_acceleration_spin.value())
+        self.drive_acceleration_spin.setDecimals(2)
+        self.drive_acceleration_spin.setSingleStep(0.05)
+        self.drive_acceleration_spin.setValue(0.10)
+        self.drive_acceleration_spin.setSuffix(" m/s^2")
 
-        self.status_label = StatusLabel()
-        self.connect_button = QPushButton("Connect")
-        self.connect_button.setIcon(self.style().standardIcon(QStyle.SP_DialogApplyButton))
-        self.disconnect_button = QPushButton("Disconnect")
-        self.disconnect_button.setIcon(self.style().standardIcon(QStyle.SP_DialogCancelButton))
-        self.emergency_stop_button = QPushButton("EMERGENCY STOP")
-        self.emergency_stop_button.setProperty("danger", True)
-        self.emergency_stop_button.setIcon(self.style().standardIcon(QStyle.SP_MessageBoxCritical))
+        self.drive_incline_spin = QDoubleSpinBox()
+        self.drive_incline_spin.setRange(0.0, 15.0)
+        self.drive_incline_spin.setDecimals(2)
+        self.drive_incline_spin.setSingleStep(0.5)
+        self.drive_incline_spin.setValue(0.0)
+        self.drive_incline_spin.setSuffix(" deg")
 
-        grid.addWidget(QLabel("피험자"), 0, 0)
-        grid.addWidget(self.subject_edit, 0, 1)
-        grid.addWidget(QLabel("상태"), 0, 2)
-        grid.addWidget(self.status_label, 0, 3)
+        self.apply_setpoint_button = QPushButton("Apply Setpoint")
+        self.apply_setpoint_button.setProperty("primary", True)
+        self.apply_setpoint_button.setIcon(self.style().standardIcon(QStyle.SP_MediaPlay))
+        self.drive_stop_button = QPushButton("Stop")
+        self.drive_stop_button.setProperty("stopButton", True)
+        self.drive_stop_button.setMinimumWidth(112)
+        self.drive_stop_button.setIcon(self.style().standardIcon(QStyle.SP_MediaStop))
+        self.drive_status_label = QLabel("대기 중")
+        self.drive_status_label.setWordWrap(True)
+
+        grid.addWidget(QLabel("Right belt speed"), 0, 0)
+        grid.addWidget(self.right_speed_spin, 0, 1)
+        grid.addWidget(QLabel("Left belt speed"), 0, 2)
+        grid.addWidget(self.left_speed_spin, 0, 3)
+        grid.addWidget(QLabel("Acceleration"), 1, 0)
+        grid.addWidget(self.drive_acceleration_spin, 1, 1)
+        grid.addWidget(QLabel("Incline setpoint"), 1, 2)
+        grid.addWidget(self.drive_incline_spin, 1, 3)
+        grid.addWidget(QLabel("Safety max speed"), 2, 0)
+        grid.addWidget(self.max_speed_spin, 2, 1)
+        grid.addWidget(QLabel("Safety max acceleration"), 2, 2)
+        grid.addWidget(self.max_acceleration_spin, 2, 3)
+        grid.addWidget(self.apply_setpoint_button, 3, 0)
+        grid.addWidget(self.drive_stop_button, 3, 1)
+        grid.addWidget(self.drive_status_label, 3, 2, 1, 2)
+        return group
+
+    def _build_condition_section(self) -> QGroupBox:
+        group = QGroupBox("3. 조건별 PWS 설정")
+        layout = QVBoxLayout(group)
+        layout.setSpacing(4)
+
+        subject_grid = QGridLayout()
+        subject_grid.setColumnStretch(1, 1)
+        self.subject_edit = QLineEdit()
+        self.subject_edit.setPlaceholderText("예: S01")
+        self.subject_edit.setText("unnamed_subject")
+        self.data_folder_edit = QLineEdit(str(self.data_dir))
+        self.data_folder_edit.setReadOnly(True)
+        self.choose_folder_button = QPushButton("Folder...")
+        self.choose_folder_button.setIcon(self.style().standardIcon(QStyle.SP_DirOpenIcon))
+        self.load_record_button = QPushButton("Load...")
+        self.load_record_button.setIcon(self.style().standardIcon(QStyle.SP_DialogOpenButton))
 
         folder_buttons = QHBoxLayout()
         folder_buttons.addWidget(self.choose_folder_button)
         folder_buttons.addWidget(self.load_record_button)
-        grid.addWidget(QLabel("저장 폴더"), 1, 0)
-        grid.addWidget(self.data_folder_edit, 1, 1, 1, 2)
-        grid.addLayout(folder_buttons, 1, 3)
-
-        grid.addWidget(QLabel("Host"), 2, 0)
-        grid.addWidget(self.host_edit, 2, 1)
-        grid.addWidget(QLabel("Port"), 2, 2)
-        grid.addWidget(self.port_spin, 2, 3)
-
-        grid.addWidget(QLabel("Safety max speed"), 3, 0)
-        grid.addWidget(self.max_speed_spin, 3, 1)
-        grid.addWidget(QLabel("Safety max acceleration"), 3, 2)
-        grid.addWidget(self.max_acceleration_spin, 3, 3)
-
-        grid.addWidget(self.simulation_checkbox, 4, 0)
-
-        manual_row = QHBoxLayout()
-        manual_row.addWidget(QLabel("Test speed"))
-        manual_row.addWidget(self.manual_speed_spin)
-        manual_row.addWidget(QLabel("Acceleration"))
-        manual_row.addWidget(self.manual_acceleration_spin)
-        manual_row.addWidget(self.manual_apply_button)
-        manual_row.addWidget(self.manual_stop_button)
-        grid.addLayout(manual_row, 5, 0, 1, 4)
-
-        button_row = QHBoxLayout()
-        button_row.addWidget(self.connect_button)
-        button_row.addWidget(self.disconnect_button)
-        button_row.addStretch(1)
-        button_row.addWidget(self.emergency_stop_button)
-        grid.addLayout(button_row, 6, 0, 1, 4)
-        return group
-
-    def _build_condition_section(self) -> QGroupBox:
-        group = QGroupBox("2. 조건별 PWS 설정")
-        layout = QVBoxLayout(group)
-        layout.setSpacing(4)
+        subject_grid.addWidget(QLabel("피험자"), 0, 0)
+        subject_grid.addWidget(self.subject_edit, 0, 1)
+        subject_grid.addWidget(QLabel("저장 폴더"), 1, 0)
+        subject_grid.addWidget(self.data_folder_edit, 1, 1)
+        subject_grid.addLayout(folder_buttons, 1, 2)
+        layout.addLayout(subject_grid)
 
         self.condition_table = QTableWidget(len(CONDITION_ORDER), 7)
         self.condition_table.setHorizontalHeaderLabels(
@@ -514,7 +639,7 @@ class MainWindow(QMainWindow):
         return group
 
     def _build_measurement_section(self) -> QGroupBox:
-        group = QGroupBox("3. PWS 측정 진행")
+        group = QGroupBox("4. PWS 측정 진행")
         layout = QGridLayout(group)
         layout.setColumnStretch(1, 1)
 
@@ -606,7 +731,7 @@ class MainWindow(QMainWindow):
         return table
 
     def _build_run_section(self) -> QGroupBox:
-        group = QGroupBox("4. 선택 조건 실행")
+        group = QGroupBox("5. 선택 조건 실행")
         layout = QGridLayout(group)
         layout.setColumnStretch(1, 1)
 
@@ -614,7 +739,7 @@ class MainWindow(QMainWindow):
         self.selected_pws_label = QLabel("--")
         self.run_duration_spin = QSpinBox()
         self.run_duration_spin.setRange(1, 7200)
-        self.run_duration_spin.setValue(300)
+        self.run_duration_spin.setValue(210)
         self.run_duration_spin.setSuffix(" s")
 
         self.run_acceleration_spin = QDoubleSpinBox()
@@ -687,11 +812,14 @@ class MainWindow(QMainWindow):
         self.load_record_button.clicked.connect(self._load_subject_record_dialog)
         self.connect_button.clicked.connect(self._connect_treadmill)
         self.disconnect_button.clicked.connect(self._disconnect_treadmill)
+        self.preflight_packet_button.clicked.connect(lambda: self._start_preflight_test("packet"))
+        self.preflight_tcp_button.clicked.connect(lambda: self._start_preflight_test("tcp"))
+        self.preflight_bench_button.clicked.connect(lambda: self._start_preflight_test("bench"))
         self.emergency_stop_button.clicked.connect(self._emergency_stop)
         self.max_speed_spin.valueChanged.connect(self._sync_safety_limits)
         self.max_acceleration_spin.valueChanged.connect(self._sync_safety_limits)
-        self.manual_apply_button.clicked.connect(self._apply_manual_speed)
-        self.manual_stop_button.clicked.connect(self._manual_stop)
+        self.apply_setpoint_button.clicked.connect(self._apply_drive_setpoint)
+        self.drive_stop_button.clicked.connect(self._drive_stop)
         self.reset_start_speeds_button.clicked.connect(self._reset_start_speeds_to_default)
         self.select_speed_button.clicked.connect(self._select_current_speed)
         self.cancel_measure_button.clicked.connect(self._cancel_measurement)
@@ -705,17 +833,18 @@ class MainWindow(QMainWindow):
 
     def _sync_safety_limits(self) -> None:
         max_speed = self.max_speed_spin.value()
-        self.manual_speed_spin.setMaximum(max_speed)
-        if self.manual_speed_spin.value() > max_speed:
-            self.manual_speed_spin.setValue(max_speed)
+        for spin in (self.right_speed_spin, self.left_speed_spin):
+            spin.setMaximum(max_speed)
+            if spin.value() > max_speed:
+                spin.setValue(max_speed)
 
         max_acceleration = self.max_acceleration_spin.value()
         self.run_acceleration_spin.setMaximum(max_acceleration)
         if self.run_acceleration_spin.value() > max_acceleration:
             self.run_acceleration_spin.setValue(max_acceleration)
-        self.manual_acceleration_spin.setMaximum(max_acceleration)
-        if self.manual_acceleration_spin.value() > max_acceleration:
-            self.manual_acceleration_spin.setValue(max_acceleration)
+        self.drive_acceleration_spin.setMaximum(max_acceleration)
+        if self.drive_acceleration_spin.value() > max_acceleration:
+            self.drive_acceleration_spin.setValue(max_acceleration)
 
     def _set_current_page(self, index: int) -> None:
         self.pages.setCurrentIndex(index)
@@ -771,6 +900,7 @@ class MainWindow(QMainWindow):
         record["subject_name"] = subject
         self.subject_record = record
         self.subject_edit.setText(subject)
+        self._apply_subject_settings(record)
         save_subject_record(self.subject_record, self.data_dir)
         self._refresh_pws_labels()
         log_event(self.logger, logging.INFO, "STORAGE", "Subject record loaded", file=selected, subject=subject)
@@ -781,6 +911,7 @@ class MainWindow(QMainWindow):
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.subject_record = load_subject_record(subject, self.data_dir)
         self.subject_record["subject_name"] = subject
+        self._apply_subject_settings(self.subject_record)
         save_subject_record(self.subject_record, self.data_dir)
         self._refresh_pws_labels()
         log_event(
@@ -799,6 +930,20 @@ class MainWindow(QMainWindow):
             simulation_mode=self.simulation_checkbox.isChecked(),
             max_speed_mps=float(self.max_speed_spin.value()),
             max_acceleration_mps2=float(self.max_acceleration_spin.value()),
+            max_incline_deg=float(self.drive_incline_spin.maximum()),
+            default_incline_deg=float(self.drive_incline_spin.value()),
+            default_acceleration_mps2=min(0.1, float(self.max_acceleration_spin.value())),
+        )
+
+    def _preflight_config(self) -> TreadmillConnectionConfig:
+        return TreadmillConnectionConfig(
+            host=self.host_edit.text().strip() or "127.0.0.1",
+            port=int(self.port_spin.value()),
+            simulation_mode=False,
+            max_speed_mps=float(self.max_speed_spin.value()),
+            max_acceleration_mps2=float(self.max_acceleration_spin.value()),
+            max_incline_deg=float(self.drive_incline_spin.maximum()),
+            default_incline_deg=0.0,
             default_acceleration_mps2=min(0.1, float(self.max_acceleration_spin.value())),
         )
 
@@ -822,8 +967,80 @@ class MainWindow(QMainWindow):
     def _default_command_acceleration(self) -> float:
         return min(0.1, float(self.max_acceleration_spin.value()))
 
+    def _drive_incline_deg(self) -> float:
+        return float(self.drive_incline_spin.value())
+
+    def _collect_subject_settings(self) -> Dict[str, Any]:
+        return {
+            "treadmill": {
+                "max_speed_mps": round(float(self.max_speed_spin.value()), 4),
+                "max_acceleration_mps2": round(float(self.max_acceleration_spin.value()), 4),
+                "right_speed_mps": round(float(self.right_speed_spin.value()), 4),
+                "left_speed_mps": round(float(self.left_speed_spin.value()), 4),
+                "drive_acceleration_mps2": round(float(self.drive_acceleration_spin.value()), 4),
+                "incline_deg": round(float(self.drive_incline_spin.value()), 2),
+            },
+            "pws": {
+                "speed_step_mps": round(float(self.pws_speed_step_spin.value()), 4),
+                "hold_seconds": int(self.pws_hold_seconds_spin.value()),
+                "transition_seconds": int(self.pws_transition_seconds_spin.value()),
+                "start_speeds": {
+                    flag.value: {
+                        "low_start_mps": round(float(self.low_start_spins[flag].value()), 4),
+                        "high_start_mps": round(float(self.high_start_spins[flag].value()), 4),
+                    }
+                    for flag in CONDITION_ORDER
+                },
+            },
+            "run": {
+                "acceleration_mps2": round(float(self.run_acceleration_spin.value()), 4),
+            },
+        }
+
+    def _store_subject_settings(self) -> None:
+        self.subject_record["settings"] = self._collect_subject_settings()
+
+    def _apply_subject_settings(self, record: Dict[str, Any]) -> None:
+        settings = record.get("settings", {})
+        if not isinstance(settings, dict):
+            return
+
+        treadmill = settings.get("treadmill", {})
+        if isinstance(treadmill, dict):
+            self._set_spin_value(self.max_speed_spin, treadmill.get("max_speed_mps"))
+            self._set_spin_value(self.max_acceleration_spin, treadmill.get("max_acceleration_mps2"))
+            self._sync_safety_limits()
+            self._set_spin_value(self.right_speed_spin, treadmill.get("right_speed_mps"))
+            self._set_spin_value(self.left_speed_spin, treadmill.get("left_speed_mps"))
+            self._set_spin_value(self.drive_acceleration_spin, treadmill.get("drive_acceleration_mps2"))
+            self._set_spin_value(self.drive_incline_spin, treadmill.get("incline_deg"))
+
+        pws = settings.get("pws", {})
+        if isinstance(pws, dict):
+            self._set_spin_value(self.pws_speed_step_spin, pws.get("speed_step_mps"))
+            self._set_spin_value(self.pws_hold_seconds_spin, pws.get("hold_seconds"))
+            self._set_spin_value(self.pws_transition_seconds_spin, pws.get("transition_seconds"))
+            start_speeds = pws.get("start_speeds", {})
+            if isinstance(start_speeds, dict):
+                for flag in CONDITION_ORDER:
+                    values = start_speeds.get(flag.value, {})
+                    if isinstance(values, dict):
+                        self._set_spin_value(self.low_start_spins[flag], values.get("low_start_mps"))
+                        self._set_spin_value(self.high_start_spins[flag], values.get("high_start_mps"))
+
+        run = settings.get("run", {})
+        if isinstance(run, dict):
+            self._set_spin_value(self.run_acceleration_spin, run.get("acceleration_mps2"))
+
+    def _set_spin_value(self, spin: Any, value: object) -> None:
+        if value is None:
+            return
+        try:
+            spin.setValue(float(value) if isinstance(spin, QDoubleSpinBox) else int(value))
+        except (TypeError, ValueError):
+            return
+
     def _connect_treadmill(self) -> None:
-        self._load_subject_from_edit()
         if self.controller is not None and self.controller.connected:
             return
         self.controller = create_controller(self._connection_config())
@@ -869,7 +1086,8 @@ class MainWindow(QMainWindow):
             return
         try:
             acceleration = self._default_command_acceleration()
-            self.controller.set_speed(speed_mps, acceleration)  # type: ignore[union-attr]
+            incline_deg = self._drive_incline_deg()
+            self.controller.set_speed(speed_mps, acceleration, incline_deg=incline_deg)  # type: ignore[union-attr]
         except TreadmillError as exc:
             self.status_label.set_status("error")
             self.engine.cancel(str(exc))
@@ -884,6 +1102,7 @@ class MainWindow(QMainWindow):
             "Speed command",
             speed_mps=round(speed_mps, 4),
             acceleration_mps2=round(acceleration, 4),
+            incline_deg=round(incline_deg, 2),
         )
 
     def _stop_treadmill(self) -> None:
@@ -897,49 +1116,204 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "정지 명령 실패", str(exc))
         self._last_commanded_speed_mps = 0.0
         self.current_speed_label.setText(format_speed(0.0))
-        log_event(self.logger, logging.INFO, "TREADMILL", "Stop command")
+        log_event(
+            self.logger,
+            logging.INFO,
+            "TREADMILL",
+            "Stop command",
+            incline_deg=round(getattr(self.controller, "current_incline_deg", self._drive_incline_deg()), 2),
+        )
 
-    def _apply_manual_speed(self) -> None:
+    def _apply_drive_setpoint(self) -> None:
         if not self._controller_ready():
             QMessageBox.warning(self, "Bertec 연결 필요", "먼저 Bertec treadmill에 연결하십시오.")
             return
         if self.engine.running or self.run_timer.isActive():
-            QMessageBox.warning(self, "수동 적용 불가", "PWS 측정 또는 Walk 실행 중에는 수동 속도 테스트를 사용할 수 없습니다.")
+            QMessageBox.warning(self, "구동 적용 불가", "PWS 측정 또는 Walk 실행 중에는 Bertec 구동 값을 직접 적용할 수 없습니다.")
             return
-        speed = min(float(self.manual_speed_spin.value()), float(self.max_speed_spin.value()))
+        right_speed = min(float(self.right_speed_spin.value()), float(self.max_speed_spin.value()))
+        left_speed = min(float(self.left_speed_spin.value()), float(self.max_speed_spin.value()))
         acceleration = min(
-            float(self.manual_acceleration_spin.value()),
+            float(self.drive_acceleration_spin.value()),
             float(self.max_acceleration_spin.value()),
         )
+        incline_deg = self._drive_incline_deg()
         try:
-            self.controller.set_speed(speed, acceleration)  # type: ignore[union-attr]
+            self.controller.set_setpoint(  # type: ignore[union-attr]
+                right_speed,
+                left_speed,
+                acceleration,
+                incline_deg=incline_deg,
+            )
         except TreadmillError as exc:
             self.status_label.set_status("error")
-            QMessageBox.critical(self, "수동 속도 적용 실패", str(exc))
+            QMessageBox.critical(self, "Bertec 구동 적용 실패", str(exc))
             return
-        self.current_speed_label.setText(format_speed(speed))
-        self.run_status_label.setText(
-            f"Manual test | {format_speed(speed)} | {format_acceleration(acceleration)}"
+        self.current_speed_label.setText(
+            f"R {format_speed(right_speed)} / L {format_speed(left_speed)}"
+        )
+        self.drive_status_label.setText(
+            f"Applied | R {right_speed:.2f} m/s | L {left_speed:.2f} m/s | "
+            f"{format_acceleration(acceleration)} | incline {incline_deg:.2f} deg"
         )
         log_event(
             self.logger,
             logging.INFO,
-            "MANUAL",
-            "Manual speed applied",
-            speed_mps=round(speed, 4),
+            "DRIVE",
+            "Bertec setpoint applied",
+            right_speed_mps=round(right_speed, 4),
+            left_speed_mps=round(left_speed, 4),
             acceleration_mps2=round(acceleration, 4),
+            incline_deg=round(incline_deg, 2),
         )
 
-    def _manual_stop(self) -> None:
+    def _drive_stop(self) -> None:
         if self.run_timer.isActive():
             self._finish_run(completed=False)
             return
         self._stop_treadmill()
         self.status_label.set_status("connected" if self._controller_ready() else "disconnected")
-        self.run_status_label.setText("Manual stop")
+        self.drive_status_label.setText("Stop command sent")
         self._apply_button_state()
 
+    def _start_preflight_test(self, test_name: str) -> None:
+        if self._preflight_running:
+            return
+        if self._controller_ready():
+            QMessageBox.warning(self, "Preflight 불가", "Preflight는 disconnected 상태에서만 실행하십시오.")
+            return
+        if self.engine.running or self.run_timer.isActive():
+            QMessageBox.warning(self, "Preflight 불가", "PWS 측정 또는 Walk 실행 중에는 Preflight를 실행할 수 없습니다.")
+            return
+
+        bench_speed_mps = min(0.05, float(self.max_speed_spin.value()))
+        accel_mps2 = min(0.10, float(self.max_acceleration_spin.value()))
+        bench_duration_s = 3.0
+        labels = {
+            "packet": "Packet Test",
+            "tcp": "TCP Probe",
+            "bench": "Bench Test",
+        }
+        label = labels.get(test_name, "Preflight")
+        if test_name in {"tcp", "bench"}:
+            detail = (
+                "Control Panel TCP로 zero-speed setpoint를 보냅니다."
+                if test_name == "tcp"
+                else f"좌우 동일 {bench_speed_mps:.2f} m/s를 {bench_duration_s:.0f}초 보낸 뒤 stop을 보냅니다."
+            )
+            reply = QMessageBox.question(
+                self,
+                label,
+                (
+                    f"{label}를 실행합니다.\n\n"
+                    f"{detail}\n"
+                    "Preflight 패킷의 incline command는 항상 0 deg입니다.\n"
+                    "벨트 위에 사람이 없고 장비 상태를 확인했습니까?"
+                ),
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
+                return
+
+        self._preflight_running = True
+        self.status_label.set_status("running")
+        self.drive_status_label.setText(f"{label} running")
+        log_event(
+            self.logger,
+            logging.INFO,
+            "PREFLIGHT",
+            f"{label} started",
+            host=self.host_edit.text().strip() or "127.0.0.1",
+            port=self.port_spin.value(),
+            test=test_name,
+            speed_mps=bench_speed_mps,
+            duration_s=bench_duration_s,
+            incline_deg=0,
+        )
+
+        thread = QThread(self)
+        worker = PreflightWorker(
+            test_name,
+            self._preflight_config(),
+            bench_speed_mps=bench_speed_mps,
+            accel_mps2=accel_mps2,
+            bench_duration_s=bench_duration_s,
+            incline_deg=0.0,
+        )
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.progress.connect(self._on_preflight_progress)
+        worker.finished.connect(self._on_preflight_finished)
+        worker.finished.connect(thread.quit)
+        worker.finished.connect(worker.deleteLater)
+        thread.finished.connect(thread.deleteLater)
+        thread.finished.connect(self._clear_preflight_worker)
+        self._preflight_thread = thread
+        self._preflight_worker = worker
+        self._apply_button_state()
+        thread.start()
+
+    def _abort_preflight(self) -> None:
+        if not self._preflight_running:
+            return
+        if self._preflight_worker is not None:
+            self._preflight_worker.request_abort()
+        self.drive_status_label.setText("Preflight stopping")
+        log_event(self.logger, logging.WARNING, "PREFLIGHT", "Preflight abort requested")
+
+    def _on_preflight_progress(self, step_result: object) -> None:
+        if not isinstance(step_result, PreflightStepResult):
+            return
+        level = logging.INFO if step_result.passed else logging.ERROR
+        status = "PASS" if step_result.passed else "FAIL"
+        self.drive_status_label.setText(f"{step_result.name}: {status}")
+        log_event(
+            self.logger,
+            level,
+            "PREFLIGHT",
+            f"{step_result.name} {status}: {step_result.message}",
+            **step_result.fields,
+        )
+
+    def _on_preflight_finished(self, result: object) -> None:
+        self._preflight_running = False
+        if not isinstance(result, PreflightResult):
+            self.status_label.set_status("error")
+            self.drive_status_label.setText("Preflight error")
+            self._apply_button_state()
+            return
+
+        self.status_label.set_status("disconnected" if result.passed else "error")
+        self.drive_status_label.setText("Preflight PASS" if result.passed else "Preflight FAIL")
+        log_event(
+            self.logger,
+            logging.INFO if result.passed else logging.ERROR,
+            "PREFLIGHT",
+            "Preflight completed",
+            passed=result.passed,
+        )
+        summary = "\n".join(
+            f"{step.name}: {'PASS' if step.passed else 'FAIL'} - {step.message}"
+            for step in result.steps
+        )
+        if result.passed:
+            QMessageBox.information(
+                self,
+                "Preflight PASS",
+                summary + "\n\n테스트는 통과했습니다. Bench Test의 실제 벨트 구동/정지는 육안으로 함께 확인하십시오.",
+            )
+        else:
+            QMessageBox.warning(self, "Preflight FAIL", summary)
+        self._apply_button_state()
+
+    def _clear_preflight_worker(self) -> None:
+        self._preflight_thread = None
+        self._preflight_worker = None
+
     def _emergency_stop(self) -> None:
+        if self._preflight_running:
+            self._abort_preflight()
         if self.engine.running:
             self.engine.cancel("Emergency stop으로 PWS 측정을 중지했습니다.")
         if self.run_timer.isActive():
@@ -1003,7 +1377,14 @@ class MainWindow(QMainWindow):
         self.ascending_selection_table.setRowCount(0)
         self.measurement_state_label.setText("PWS 측정을 시작합니다.")
         self.engine.start(flag, self._measurement_config(flag))
-        log_event(self.logger, logging.INFO, "PWS", "Measurement started", condition=flag.value)
+        log_event(
+            self.logger,
+            logging.INFO,
+            "PWS",
+            "Measurement started",
+            condition=flag.value,
+            incline_deg=round(self._drive_incline_deg(), 2),
+        )
         self._apply_button_state()
 
     def _select_current_speed(self) -> None:
@@ -1073,6 +1454,7 @@ class MainWindow(QMainWindow):
             QMessageBox.Yes,
         )
         if answer == QMessageBox.Yes:
+            self._store_subject_settings()
             path = update_pws(self.subject_record, flag, median_speed, selections, self.data_dir)
             self._refresh_pws_labels()
             log_event(
@@ -1152,8 +1534,13 @@ class MainWindow(QMainWindow):
         self._run_planned_s = int(self.run_duration_spin.value())
         self._run_elapsed_s = 0
         self._run_remaining_s = self._run_planned_s
+        incline_deg = self._drive_incline_deg()
         try:
-            self.controller.set_speed(self._run_speed_mps, self._run_acceleration_mps2)  # type: ignore[union-attr]
+            self.controller.set_speed(  # type: ignore[union-attr]
+                self._run_speed_mps,
+                self._run_acceleration_mps2,
+                incline_deg=incline_deg,
+            )
         except TreadmillError as exc:
             self.status_label.set_status("error")
             QMessageBox.critical(self, "Start 실패", str(exc))
@@ -1172,6 +1559,7 @@ class MainWindow(QMainWindow):
             condition=self.current_condition.value,
             speed_mps=round(self._run_speed_mps, 4),
             acceleration_mps2=round(self._run_acceleration_mps2, 4),
+            incline_deg=round(incline_deg, 2),
             duration_s=self._run_planned_s,
         )
         self._apply_button_state()
@@ -1189,6 +1577,7 @@ class MainWindow(QMainWindow):
         self.run_status_label.setText(
             f"{condition} | {format_speed(self._run_speed_mps)} | "
             f"{format_acceleration(self._run_acceleration_mps2)} | "
+            f"incline {self._drive_incline_deg():.2f} deg | "
             f"남은 시간 {self._run_remaining_s}s / 총 {self._run_planned_s}s"
         )
 
@@ -1201,6 +1590,7 @@ class MainWindow(QMainWindow):
         self._stop_treadmill()
         flag = self._run_flag
         if flag is not None:
+            self._store_subject_settings()
             path = append_run(
                 self.subject_record,
                 flag,
@@ -1210,6 +1600,7 @@ class MainWindow(QMainWindow):
                 self._run_elapsed_s,
                 completed,
                 self.data_dir,
+                incline_deg=self._drive_incline_deg(),
             )
             log_event(
                 self.logger,
@@ -1220,6 +1611,7 @@ class MainWindow(QMainWindow):
                 completed=completed,
                 elapsed_s=self._run_elapsed_s,
                 acceleration_mps2=round(self._run_acceleration_mps2, 4),
+                incline_deg=round(self._drive_incline_deg(), 2),
                 path=str(path),
             )
         self.status_label.set_status("connected" if self._controller_ready() else "disconnected")
@@ -1232,34 +1624,44 @@ class MainWindow(QMainWindow):
         connected = self._controller_ready()
         measuring = self.engine.running
         running = self.run_timer.isActive()
+        testing = self._preflight_running
 
-        self.connect_button.setEnabled(not connected)
-        self.disconnect_button.setEnabled(connected and not running)
+        self.connect_button.setEnabled(not connected and not testing)
+        self.disconnect_button.setEnabled(connected and not running and not testing)
+        preflight_enabled = not connected and not measuring and not running and not testing
+        self.preflight_packet_button.setEnabled(preflight_enabled)
+        self.preflight_tcp_button.setEnabled(preflight_enabled)
+        self.preflight_bench_button.setEnabled(preflight_enabled)
         self.select_speed_button.setEnabled(measuring and self.engine.phase in {
             MeasurementPhase.ASCENDING,
             MeasurementPhase.DESCENDING,
-        })
-        self.cancel_measure_button.setEnabled(measuring)
+        } and not testing)
+        self.cancel_measure_button.setEnabled(measuring and not testing)
         has_saved_pws = (
             self.subject_record.get("pws", {}).get(self.current_condition.value)
             is not None
         )
-        self.start_run_button.setEnabled(has_saved_pws and not measuring and not running)
-        self.stop_run_button.setEnabled(running)
-        self.manual_speed_spin.setEnabled(connected and not measuring and not running)
-        self.manual_acceleration_spin.setEnabled(connected and not measuring and not running)
-        self.manual_apply_button.setEnabled(connected and not measuring and not running)
-        self.manual_stop_button.setEnabled(connected and not measuring)
-        self.pws_speed_step_spin.setEnabled(not measuring and not running)
-        self.pws_hold_seconds_spin.setEnabled(not measuring and not running)
-        self.pws_transition_seconds_spin.setEnabled(not measuring and not running)
+        self.start_run_button.setEnabled(has_saved_pws and not measuring and not running and not testing)
+        self.stop_run_button.setEnabled(running and not testing)
+        can_edit_drive = not measuring and not running and not testing
+        self.max_speed_spin.setEnabled(can_edit_drive)
+        self.max_acceleration_spin.setEnabled(can_edit_drive)
+        self.right_speed_spin.setEnabled(can_edit_drive)
+        self.left_speed_spin.setEnabled(can_edit_drive)
+        self.drive_acceleration_spin.setEnabled(can_edit_drive)
+        self.drive_incline_spin.setEnabled(can_edit_drive)
+        self.apply_setpoint_button.setEnabled(connected and can_edit_drive)
+        self.drive_stop_button.setEnabled(connected and not measuring and not testing)
+        self.pws_speed_step_spin.setEnabled(not measuring and not running and not testing)
+        self.pws_hold_seconds_spin.setEnabled(not measuring and not running and not testing)
+        self.pws_transition_seconds_spin.setEnabled(not measuring and not running and not testing)
         for spin in self.low_start_spins.values():
-            spin.setEnabled(not measuring and not running)
+            spin.setEnabled(not measuring and not running and not testing)
         for spin in self.high_start_spins.values():
-            spin.setEnabled(not measuring and not running)
-        self.reset_start_speeds_button.setEnabled(not measuring and not running)
+            spin.setEnabled(not measuring and not running and not testing)
+        self.reset_start_speeds_button.setEnabled(not measuring and not running and not testing)
         for button in self.measure_buttons.values():
-            button.setEnabled(connected and not measuring and not running)
+            button.setEnabled(connected and not measuring and not running and not testing)
 
     def _append_log_record(self, record: object) -> None:
         if not isinstance(record, dict):
@@ -1279,6 +1681,11 @@ class MainWindow(QMainWindow):
         self.log_view.appendPlainText(raw_line)
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
+        if self._preflight_running:
+            self._abort_preflight()
+            if self._preflight_thread is not None:
+                self._preflight_thread.quit()
+                self._preflight_thread.wait(5000)
         if self.engine.running:
             self.engine.cancel("GUI 종료로 PWS 측정을 중지했습니다.")
         if self.run_timer.isActive():
